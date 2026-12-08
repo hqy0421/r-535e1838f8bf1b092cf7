@@ -13,6 +13,7 @@ import { examineEdition } from '../release/admission.mjs';
 import { EditionShelf } from '../release/edition.mjs';
 import { EditionReadingRoom } from '../release/reading-room.mjs';
 import { PreloadDesk } from '../scheduling/batches.mjs';
+import { planChildren, preloadOptions } from '../scheduling/plan.mjs';
 import { createDeskServer } from '../server/router.mjs';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
@@ -104,6 +105,119 @@ test('a failed background job leaves its lane to the next child', async () => {
   assert.deepEqual(batch.jobs.map(job => job.status), ['failed', 'ready', 'ready']);
   assert.equal(batch.peak, 1);
   assert.equal(loader.state('citations'), 'cold');
+});
+
+function planLoader(resident = [], ready = []) {
+  return {
+    resident: new Set(resident),
+    state: entry => (ready.includes(entry) ? 'ready' : 'cold'),
+  };
+}
+
+function planAt(path, options = {}, resident = [], ready = []) {
+  return planChildren(manifest, planLoader(resident, ready), path, options);
+}
+
+test('shared dependencies are owned by the nearest common fascicle and charged once', () => {
+  const plan = planAt('/survey');
+  const math = plan.attribution.find(row => row.id === 'traverse-math');
+  assert.equal(math.shared, true);
+  assert.deepEqual(math.owner, { kind: 'fascicle', path: '/survey' });
+  assert.deepEqual(math.pages.sort(),
+    ['/survey/bearings', '/survey/levels', '/survey/transects']);
+  const fascicle = plan.fascicleBudgets[0];
+  assert.equal(fascicle.path, '/survey');
+  assert.deepEqual(fascicle.modules, ['traverse-math']);
+  assert.equal(fascicle.used, manifest.graph.asset('traverse-math').bytes);
+  assert.equal(fascicle.used, fascicle.cap - fascicle.remaining);
+  // Private entry modules stay on their own page ledger.
+  assert.deepEqual(
+    plan.attribution.find(row => row.id === 'levels').owner,
+    { kind: 'page', path: '/survey/levels' },
+  );
+  // The shared byte cost appears once across every job, on the first consumer.
+  assert.deepEqual(plan.jobs.map(job => job.fascicleSpend),
+    [math.bytes, 0, 0]);
+});
+
+test('nested batches attribute shared modules to the deepest common fascicle', () => {
+  const plan = planAt('/survey/transects');
+  const owners = Object.fromEntries(plan.attribution.map(row => [row.id, row.owner]));
+  assert.deepEqual(owners['station-evidence'],
+    { kind: 'fascicle', path: '/survey/transects' });
+  assert.deepEqual(owners['traverse-math'],
+    { kind: 'fascicle', path: '/survey/transects' });
+  assert.deepEqual(owners['peg-book'],
+    { kind: 'page', path: '/survey/transects/peg-book' });
+  const fascicle = plan.fascicleBudgets[0];
+  assert.deepEqual([...fascicle.modules].sort(),
+    ['station-evidence', 'traverse-math']);
+});
+
+test('a common fascicle cap gates every consumer without changing ownership', () => {
+  const cap = manifest.graph.asset('traverse-math').bytes;
+  const tight = planAt('/survey', { perFascicle: cap - 1 });
+  assert.equal(tight.jobs.length, 0);
+  assert.ok(tight.skipped.every(row => row.reason === 'fascicle-limit'));
+  // Ownership is fixed from the full candidate set even when all are blocked.
+  assert.deepEqual(
+    tight.attribution.find(row => row.id === 'traverse-math').owner,
+    { kind: 'fascicle', path: '/survey' },
+  );
+  // An exact cap admits the first consumer; later consumers ride the single charge.
+  const exact = planAt('/survey', { perFascicle: cap });
+  assert.equal(exact.jobs.length, 3);
+  assert.equal(exact.fascicleBudgets[0].remaining, 0);
+  assert.deepEqual(exact.skipped, []);
+});
+
+test('page credit only covers private modules and never pays a shared dependency', () => {
+  // Shared traverse-math (2080) stays on the fascicle ledger even when the page
+  // cap would never fit it; only the 1656-byte private bearings entry is blocked.
+  const plan = planAt('/survey', { perPage: 1600 });
+  assert.deepEqual(plan.skipped.map(row => [row.path, row.reason]),
+    [['/survey/bearings', 'page-limit']]);
+  assert.equal(plan.jobs.length, 2);
+  const fascicle = plan.fascicleBudgets[0];
+  assert.deepEqual(fascicle.modules, ['traverse-math']);
+  assert.ok(plan.pageBudgets.every(ledger => !ledger.modules.includes('traverse-math')));
+});
+
+test('resident modules draw no cold credit even when another fascicle carried them', () => {
+  const resident = ['traverse-math'];
+  const plan = planAt('/survey', {}, resident);
+  const math = plan.attribution.find(row => row.id === 'traverse-math');
+  assert.equal(math.resident, true);
+  assert.equal(math.charged, false);
+  assert.equal(plan.fascicleBudgets.length, 0);
+  assert.ok(plan.jobs.every(job => job.fascicleSpend === 0));
+  assert.ok(plan.jobs.every(job => !job.missing.includes('traverse-math')));
+  // A zero fascicle cap no longer matters once the shared module is resident.
+  const zeroCap = planAt('/survey', { perFascicle: 0 }, resident);
+  assert.equal(zeroCap.jobs.length, 3);
+});
+
+test('an only-child batch charges every cold module to the page itself', () => {
+  const plan = planAt('/sources/folios');
+  assert.equal(plan.fascicleBudgets.length, 0);
+  assert.equal(plan.jobs.length, 1);
+  assert.ok(plan.jobs[0].charges.every(charge => charge.owner.kind === 'page'));
+  assert.equal(plan.jobs[0].fascicleSpend, 0);
+});
+
+test('a ready page is skipped resident without touching the credit ledgers', () => {
+  const plan = planAt('/survey', {}, ['traverse-math', 'transects'], ['transects']);
+  assert.deepEqual(
+    plan.skipped.filter(row => row.reason === 'resident').map(row => row.path),
+    ['/survey/transects'],
+  );
+  assert.equal(plan.jobs.length, 2);
+});
+
+test('preload options validate the separate fascicle limit', () => {
+  assert.equal(preloadOptions().perFascicle, 65536);
+  assert.throws(() => preloadOptions({ perFascicle: -1 }), /fascicle limit/);
+  assert.throws(() => preloadOptions({ perFascicle: 2 ** 24 + 1 }), /fascicle limit/);
 });
 
 test('a late page can load without committing the address or opening evidence', async () => {

@@ -20,7 +20,7 @@ export class ReadingDesk {
     this.tab = 'reader';
     this.filter = '';
     this.prefix = '/';
-    this.planOptions = { lanes: 2, perPage: 65536 };
+    this.planOptions = { lanes: 2, perPage: 65536, perFascicle: 65536 };
     this.limits = releaseLimits();
     this.decision = null;
     this.issued = null;
